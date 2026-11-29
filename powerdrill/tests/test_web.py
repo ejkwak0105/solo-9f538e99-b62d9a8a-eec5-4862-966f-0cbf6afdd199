@@ -179,3 +179,107 @@ def test_reset_clears_controller_and_simulator(services):
     assert state["configured"] is False
     assert state["hosts"] == []
     assert state["now"] == 0
+
+
+# --------------------------------------------------- delayed-trip drill API
+
+def _ready_stack(base):
+    requests.post(base + "/api/config", json={"hosts": HOSTS, "cap_w": 2400, "deadline": 40})
+    requests.post(base + "/api/start", json={})
+    for _ in range(40):
+        snap = requests.post(base + "/api/tick", json={"seconds": 1}).json()
+        if all(h["ready_actual"] is not None for h in snap["hosts"]):
+            return snap
+    raise AssertionError("hosts did not become ready")
+
+
+def test_arm_validation_over_http(services):
+    base, _ = services
+    _ready_stack(base)
+    bad = requests.post(base + "/api/protection/arm",
+                        json={"overload_w": 99999, "trip_delay_s": 3})
+    assert bad.status_code == 400
+    assert "机柜原上限" in bad.json()["error"]
+    bad2 = requests.post(base + "/api/protection/arm",
+                         json={"overload_w": 1000, "trip_delay_s": 0})
+    assert bad2.status_code == 400
+
+
+def test_protection_load_refused_when_over_cap(services):
+    base, _ = services
+    _ready_stack(base)
+    arm = requests.post(base + "/api/protection/arm",
+                        json={"overload_w": 2000, "trip_delay_s": 3}).json()
+    assert arm["ok"] and arm["protection"]["armed"]
+    # 770 base + 2000 extra = 2770 > 2400 cap -> PDU refuses, accepted=false.
+    out = requests.post(base + "/api/protection/load",
+                        json={"host": "web-1", "extra_w": 2000, "duration_s": 4}).json()
+    assert out["accepted"] is False
+    assert "上限" in out["reason"]
+    assert out["protection"]["load_refused"] == 1
+
+
+def test_trip_then_fast_forward_stops_at_trip_second(services):
+    base, _ = services
+    snap = _ready_stack(base)
+    requests.post(base + "/api/protection/arm",
+                  json={"overload_w": 1000, "trip_delay_s": 2})
+    # 770 + 400 = 1170 > 1000 on the landing second.
+    req = requests.post(base + "/api/protection/load",
+                        json={"host": "web-1", "extra_w": 400, "duration_s": 20}).json()
+    assert req["accepted"] is True
+    # Ask to jump far beyond the expected trip.
+    out = requests.post(base + "/api/tick", json={"seconds": 25}).json()
+    assert out["tripped"] is True
+    assert out["now"] == out["tripped_at"]
+    assert out["now"] < snap["now"] + 25
+    assert out["load_w"] == 0
+    # All load jobs are recorded as interrupted and remain queryable.
+    assert out["protection"]["jobs"]
+    assert all(j["status"] == "interrupted" for j in out["protection"]["jobs"])
+    # After the trip, ordinary test requests are not forwarded.
+    r = requests.post(base + "/api/request", json={"host": "web-1"}).json()
+    assert r["results"][0]["sent"] is False
+
+
+def test_fast_forward_and_stepwise_agree(services):
+    base, drill = services
+
+    def run(fast):
+        requests.post(base + "/api/reset", json={})
+        _ready_stack(base)
+        requests.post(base + "/api/protection/arm",
+                      json={"overload_w": 1000, "trip_delay_s": 3})
+        now = lambda: requests.get(base + "/api/state").json()["now"]
+
+        def goto(target):
+            gap = target - now()
+            if gap > 0:
+                if fast:
+                    requests.post(base + "/api/tick", json={"seconds": gap})
+                else:
+                    for _ in range(gap):
+                        requests.post(base + "/api/tick", json={"seconds": 1})
+
+        t0 = now()
+        goto(t0 + 1)
+        requests.post(base + "/api/protection/load",
+                      json={"host": "web-1", "extra_w": 200, "duration_s": 3})
+        goto(t0 + 2)
+        requests.post(base + "/api/protection/load",
+                      json={"host": "web-2", "extra_w": 100, "duration_s": 2})
+        goto(t0 + 6)
+        requests.post(base + "/api/protection/load",
+                      json={"host": "db-1", "extra_w": 300, "duration_s": 2})
+        goto(t0 + 12)
+        s = requests.get(base + "/api/state").json()
+        return s
+
+    step = run(fast=False)
+    fast = run(fast=True)
+    for k in ("now", "tripped", "tripped_at"):
+        assert step[k] == fast[k]
+    assert step["protection"]["jobs"] == fast["protection"]["jobs"]
+    assert step["protection"]["arm_peak_w"] == fast["protection"]["arm_peak_w"]
+    assert (fast["protection"]["pdu_calls_after_arm"]
+            < step["protection"]["pdu_calls_after_arm"])

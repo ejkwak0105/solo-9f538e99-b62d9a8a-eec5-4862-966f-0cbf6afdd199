@@ -10,9 +10,11 @@ Pages
 ``GET /api/state``    full snapshot (polled by the page)
 ``POST /api/config``  configure 2..6 hosts + cap + deadline
 ``POST /api/start``   compute the plan; close only if every host is in time
-``POST /api/tick``    advance the simulated clock by N seconds
+``POST /api/tick``    advance the simulated clock by N seconds (fast-forward)
 ``POST /api/delay``   make one host take a few extra seconds
 ``POST /api/request`` send real HTTP test traffic to probe-passed hosts
+``POST /api/protection/arm``   enable the delayed-trip protection drill
+``POST /api/protection/load``  send a load-bearing test request to one host
 ``POST /api/reset``   clear the exercise
 """
 
@@ -154,6 +156,42 @@ def api_request():
         result = DRILL.test_request(name)
     except Exception as exc:  # simulator down should not 500 the page
         return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 502
+    return jsonify({"ok": True, **result})
+
+
+@app.post("/api/protection/arm")
+def api_arm_protection():
+    body = _json()
+    try:
+        overload_w = float(body["overload_w"])
+        trip_delay_s = int(body["trip_delay_s"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BadInput(f"过载阈值/跳闸延时不合法：{exc}") from exc
+    return jsonify({"ok": True, **DRILL.arm_protection(overload_w, trip_delay_s)})
+
+
+@app.post("/api/protection/load")
+def api_load_request():
+    body = _json()
+    name = body.get("host")
+    if not isinstance(name, str) or not name:
+        raise BadInput("host 必填")
+    try:
+        extra_w = float(body["extra_w"])
+        duration_s = int(body["duration_s"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BadInput(f"额外瓦数/持续秒数不合法：{exc}") from exc
+    try:
+        result = DRILL.load_request(name, extra_w, duration_s)
+    except ValueError as exc:
+        # Validation refusals (busy host, not armed, tripped, ...) are 400s.
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:  # simulator down should not 500 the page
+        return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 502
+    if not result.get("accepted", True):
+        # PDU-side refusal (cap breach): keep 200 + accepted=false so the page
+        # can show the PDU's reason alongside the live state.
+        return jsonify({"ok": True, **result})
     return jsonify({"ok": True, **result})
 
 

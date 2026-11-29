@@ -79,6 +79,24 @@ class SimulatorClient:
     def serve(self, name: str, t: int, op: str = "health") -> dict:
         return self._request("POST", f"/api/hosts/{name}/request", {"op": op, "t": t})
 
+    # --------------------------------------------------- delayed-trip drill
+    def arm_protection(self, overload_w: float, trip_delay_s: int, t: int) -> dict:
+        return self._request(
+            "POST", "/api/protection/arm",
+            {"overload_w": overload_w, "trip_delay_s": trip_delay_s, "t": t},
+        )
+
+    def load_request(self, name: str, extra_w: float, duration_s: int, t: int) -> dict:
+        return self._request(
+            "POST", f"/api/hosts/{name}/load",
+            {"extra_w": extra_w, "duration_s": duration_s, "t": t},
+        )
+
+    def advance_protection(self, target_t: int) -> dict:
+        return self._request(
+            "POST", "/api/protection/advance", {"target_t": target_t}
+        )
+
     def state(self) -> dict:
         return self._request("GET", "/api/state")
 
@@ -144,6 +162,16 @@ class Drill:
         self.peak_at = 0
         self.sim_error: Optional[str] = None
         self.sim_state: Optional[dict] = None
+        # --- delayed-trip protection ("延时跳闸演练") ---------------------
+        self.protection_armed = False
+        self.overload_w: Optional[float] = None
+        self.trip_delay_s: Optional[int] = None
+        self.tripped = False
+        self.tripped_at: Optional[int] = None
+        self.arm_t: Optional[int] = None
+        self.load_jobs: List[dict] = []          # controller-side ledger
+        self.pdu_calls_baseline = 0              # PDU calls at arm time
+        self.pdu_calls_after_arm = 0
         self._log("系统", "演练控制器已启动，等待配置")
 
     # ------------------------------------------------------------------ util
@@ -175,8 +203,19 @@ class Drill:
             return h.spec.steady_w
         return 0.0
 
+    def _load_job_draw(self) -> float:
+        """Extra watts of active load-bearing jobs at the current second."""
+        if self.tripped:
+            return 0.0
+        return sum(
+            j["extra_w"] for j in self.load_jobs
+            if j["status"] == "active" and j["start_t"] <= self.now < j["end_t"]
+        )
+
     def current_load(self) -> float:
-        return sum(self._draw(h) for h in self.hosts.values())
+        if self.tripped:
+            return 0.0
+        return sum(self._draw(h) for h in self.hosts.values()) + self._load_job_draw()
 
     # ----------------------------------------------------------- configure
     def configure(self, hosts: List[HostSpec], cap_w: float, deadline: int) -> dict:
@@ -222,6 +261,7 @@ class Drill:
             self.peak_w = 0.0
             self.peak_at = 0
             self.sim_error = None
+            self._reset_protection()
             self._log(
                 "配置",
                 f"{len(hosts)} 台主机，上限 {cap_w:.0f}W，复电时限 {deadline}s",
@@ -262,12 +302,24 @@ class Drill:
             self.peak_at = 0
             self.sim_error = None
             self.sim_state = None
+            self._reset_protection()
             try:
                 self.sim.reset()
             except Exception as exc:
                 self._sim_fail(exc)
             self._log("系统", "演练已重置")
             return self.snapshot()
+
+    def _reset_protection(self) -> None:
+        self.protection_armed = False
+        self.overload_w = None
+        self.trip_delay_s = None
+        self.tripped = False
+        self.tripped_at = None
+        self.arm_t = None
+        self.load_jobs = []
+        self.pdu_calls_baseline = 0
+        self.pdu_calls_after_arm = 0
 
     # -------------------------------------------------------------- plan
     def _build_plan(self) -> engine.PlanResult:
@@ -412,6 +464,8 @@ class Drill:
             if not self.closed:
                 raise ValueError("尚未合闸，不能推进时钟")
             seconds = max(1, int(seconds))
+            if self.protection_armed:
+                return self._tick_protection(seconds)
             for _ in range(seconds):
                 self.now += 1
                 # Finish the previous second's startup windows *before* closing
@@ -425,6 +479,64 @@ class Drill:
                 self._record_load()
             self._sync_sim()
             return self.snapshot()
+
+    def _tick_protection(self, seconds: int) -> dict:
+        """Clock advance during the delayed-trip phase.
+
+        Every host is already steady, so the base load is constant and the PDU
+        owns the only state that moves (overload streak, job expiry, trip).
+        The controller jumps straight to the target second in one compressed
+        HTTP call; when the PDU trips earlier it reports the actual trip second
+        and the controller stops there -- identical to stepping second by
+        second, but idle spans add zero PDU requests.
+        """
+        target = self.now + seconds
+        if self.tripped:
+            # A tripped rack is frozen at its trip second; further "advances"
+            # keep the data view available without moving the clock.
+            self._log("跳闸", "整柜已断开，时钟停在跳闸秒；可继续查看峰值与带载结果")
+            return self.snapshot()
+        try:
+            res = self.sim.advance_protection(target)
+        except Exception as exc:
+            self._sim_fail(exc)
+            raise ValueError(f"配电模拟服务不可用，无法推进：{exc}") from exc
+        self._absorb_protection(res)
+        if self.tripped and self.tripped_at is not None:
+            self.now = self.tripped_at
+            self._record_load()
+            self._log(
+                "跳闸",
+                f"快进在实际跳闸秒 {self.tripped_at}s 停止（目标 {target}s）；"
+                "在途与同秒到期带载均记中断，值班台停止转发试请求",
+            )
+            return self.snapshot()
+        self.now = target
+        self._record_load()
+        return self.snapshot()
+
+    def _absorb_protection(self, res: dict) -> None:
+        """Mirror the PDU's authoritative protection state into the controller.
+
+        The arm/load/advance responses already carry the PDU's full state, so
+        no extra ``GET /api/state`` round-trip is needed: idle seconds must not
+        inflate the number of PDU requests.
+        """
+        view = res.get("protection") or res.get("state") or {}
+        if view:
+            self.tripped = bool(view.get("tripped"))
+            self.tripped_at = view.get("tripped_at")
+            # Refresh the ledger with the PDU's job lifecycle (completions and
+            # same-second interruptions included).
+            self.load_jobs = [dict(j) for j in view.get("jobs", [])]
+        else:
+            self.tripped = bool(res.get("tripped", self.tripped))
+            if res.get("tripped_at") is not None:
+                self.tripped_at = res["tripped_at"]
+        sim_state = res.get("sim_state")
+        if sim_state is not None:
+            self.sim_state = sim_state
+            self.sim_error = None
 
     def _close_due(self) -> None:
         for h in self._pending():
@@ -500,6 +612,16 @@ class Drill:
             targets = [self.hosts[name]] if name else list(self.hosts.values())
             results = []
             for h in targets:
+                if self.tripped:
+                    # 跳闸后值班台停止转发试请求：控制器侧直接拦下。
+                    entry = {
+                        "t": self.now, "host": h.spec.name, "sent": False,
+                        "ok": False, "detail": f"整柜已于 {self.tripped_at}s 跳闸，停止转发",
+                    }
+                    self.requests.append(entry)
+                    results.append(entry)
+                    self._log("试请求", f"整柜已跳闸，{h.spec.name} 的试请求未转发")
+                    continue
                 if h.ready_actual is None:
                     entry = {
                         "t": self.now, "host": h.spec.name, "sent": False,
@@ -538,6 +660,110 @@ class Drill:
             self._sync_sim()
             return {"results": results, **self.snapshot()}
 
+    # --------------------------------------------------- delayed-trip drill
+    def arm_protection(self, overload_w: float, trip_delay_s: int) -> dict:
+        """开启延时跳闸演练（主机全部就绪后才允许）。"""
+        with self.lock:
+            self._require_config()
+            if not self.closed:
+                raise ValueError("尚未合闸，不能开启保护")
+            if self.protection_armed:
+                raise ValueError("延时跳闸保护已开启")
+            if self.tripped:
+                raise ValueError("整柜已跳闸，请先复位")
+            if not self.hosts or any(h.ready_actual is None for h in self.hosts.values()):
+                raise ValueError("主机尚未全部就绪，不能开启延时跳闸演练")
+            overload_w = float(overload_w)
+            trip_delay_s = int(trip_delay_s)
+            if overload_w <= 0:
+                raise ValueError("过载功率阈值必须为正数")
+            if trip_delay_s < 1:
+                raise ValueError("跳闸延时必须为正整数秒")
+            if self.cap_w is not None and overload_w > self.cap_w:
+                raise ValueError(
+                    f"过载阈值 {overload_w:.0f}W 不能高于机柜原上限 {self.cap_w:.0f}W"
+                )
+            try:
+                res = self.sim.arm_protection(overload_w, trip_delay_s, self.now)
+            except Exception as exc:
+                self._sim_fail(exc)
+                raise ValueError(f"配电模拟服务不可用，无法开启保护：{exc}") from exc
+            if not res.get("ok"):
+                raise ValueError(f"配电端拒绝开启保护：{res.get('reason', '')}")
+            self.protection_armed = True
+            self.overload_w = overload_w
+            self.trip_delay_s = trip_delay_s
+            self.arm_t = self.now
+            self.tripped = False
+            self.tripped_at = None
+            self.load_jobs = []
+            self._log(
+                "保护",
+                f"延时跳闸保护开启：过载阈值 {overload_w:.0f}W，"
+                f"总功率连续 {trip_delay_s}s 超过即断开整柜",
+            )
+            # The arm response carries the full PDU state; absorb it (which
+            # also fixes the call baseline) without an extra round-trip.
+            self._absorb_protection(res)
+            self.pdu_calls_baseline = (self.sim_state or {}).get("pdu_calls", 0)
+            return self.snapshot()
+
+    def load_request(self, name: str, extra_w: float, duration_s: int) -> dict:
+        """向一台就绪主机发带载试请求（额外瓦数 × 持续秒数）。"""
+        with self.lock:
+            self._require_config()
+            if name not in self.hosts:
+                raise ValueError(f"未知主机 {name}")
+            extra_w = float(extra_w)
+            duration_s = int(duration_s)
+            if extra_w <= 0:
+                raise ValueError("额外瓦数必须为正数")
+            if duration_s < 1:
+                raise ValueError("持续秒数必须为正整数")
+            h = self.hosts[name]
+            if self.tripped:
+                raise ValueError(f"整柜已于 {self.tripped_at}s 跳闸，停止转发带载请求")
+            if not self.protection_armed:
+                raise ValueError("请先开启延时跳闸保护")
+            if h.ready_actual is None:
+                raise ValueError(f"{name} 未就绪，不能带载")
+            # Controller-side guard for "每台主机同时只处理一笔": the PDU
+            # enforces the same rule independently.
+            if any(j["host"] == name and j["status"] == "active"
+                   for j in self.load_jobs):
+                raise ValueError(f"{name} 已有一笔在途带载请求，需等其结束")
+            try:
+                res = self.sim.load_request(name, extra_w, duration_s, self.now)
+            except Exception as exc:
+                self._sim_fail(exc)
+                raise ValueError(f"配电模拟服务不可用：{exc}") from exc
+            if not res.get("ok"):
+                # Refusal responses carry no full state; refresh the PDU view
+                # so the rejection counter is visible on the board.
+                self._absorb_protection(res)
+                if res.get("sim_state") is None:
+                    self._sync_sim()
+                self._log("带载拒收", f"{name} 带载 +{extra_w:.0f}W 被配电端拒收："
+                                      f"{res.get('reason', '')}")
+                return {**self.snapshot(), "accepted": False,
+                        "reason": res.get("reason", ""),
+                        "combined_w": res.get("combined_w")}
+            job = res["job"]
+            self.load_jobs = [j for j in self.load_jobs if j["id"] != job["id"]]
+            self.load_jobs.append(dict(job))
+            self._log(
+                "带载接单",
+                f"#{job['id']} {name} 带载 +{extra_w:.0f}W × {duration_s}s，"
+                f"叠加后 {res.get('combined_w')}W，{job['end_t']}s 到期",
+            )
+            self._absorb_protection(res)
+            if self.tripped:
+                self._log(
+                    "跳闸",
+                    f"带载接单秒即触发跳闸（{self.tripped_at}s），该笔与所有在途带载记中断",
+                )
+            return {**self.snapshot(), "accepted": True, "job": job}
+
     # ----------------------------------------------------------- snapshots
     def _require_config(self) -> None:
         if self.cap_w is None or self.deadline is None:
@@ -572,6 +798,9 @@ class Drill:
     def snapshot(self) -> dict:
         with self.lock:
             plan = self._plan_view(self.plan, self.plan_now) if self.plan else None
+            sim = self.sim_state or {}
+            prot = sim.get("protection") or {}
+            pdu_total = sim.get("pdu_calls", 0)
             return {
                 "configured": self.cap_w is not None,
                 "now": self.now,
@@ -580,7 +809,11 @@ class Drill:
                 "remaining": (self.deadline - self.now) if self.deadline is not None else None,
                 "closed": self.closed,
                 "stopped": self.stopped,
+                "tripped": self.tripped,
+                "tripped_at": self.tripped_at,
                 "load_w": self.current_load(),
+                "base_w": (sum(self._draw(h) for h in self.hosts.values())
+                           if not self.tripped else 0.0),
                 "peak_w": self.peak_w,
                 "peak_at": self.peak_at,
                 "hosts": [h.to_dict() for h in self.hosts.values()],
@@ -590,4 +823,20 @@ class Drill:
                 "requests": list(self.requests[-30:]),
                 "sim": self.sim_state,
                 "sim_error": self.sim_error,
+                # --- delayed-trip protection -----------------------------
+                "protection": {
+                    "armed": self.protection_armed,
+                    "overload_w": self.overload_w,
+                    "trip_delay_s": self.trip_delay_s,
+                    "tripped": self.tripped,
+                    "tripped_at": self.tripped_at,
+                    "arm_t": self.arm_t,
+                    "overload_streak": prot.get("overload_streak", 0),
+                    "arm_peak_w": prot.get("arm_peak_w", 0.0),
+                    "arm_peak_at": prot.get("arm_peak_at"),
+                    "load_refused": prot.get("load_refused", 0),
+                    "jobs": list(self.load_jobs),
+                    "pdu_calls_total": pdu_total,
+                    "pdu_calls_after_arm": max(0, pdu_total - self.pdu_calls_baseline),
+                },
             }

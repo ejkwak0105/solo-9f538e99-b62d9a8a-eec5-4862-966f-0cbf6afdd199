@@ -102,6 +102,7 @@
   <h1>机柜复电值班演练</h1>
   <span class="pill" id="statusPill">未配置</span>
   <span class="pill" id="clockPill">t = 0s</span>
+  <span class="pill bad" id="tripPill" style="display:none">已跳闸</span>
   <span class="muted" style="margin-left:auto;font-size:12px">配电模拟服务 <code id="simUrl"></code></span>
 </header>
 
@@ -164,6 +165,12 @@
         <button id="stepBtn" disabled>前进 1 秒</button>
         <button id="step5Btn" disabled>前进 5 秒</button>
         <button id="runBtn" disabled>自动播放</button>
+      </div>
+      <div class="btnrow" style="margin-top:8px">
+        <input id="ffSecs" type="number" min="1" step="1" value="20"
+               style="width:90px" title="快进到指定秒">
+        <button id="ffBtn" disabled>快进到该秒</button>
+        <span class="muted" id="ffHint" style="font-size:11px"></span>
       </div>
 
       <div style="margin-top:14px">
@@ -230,6 +237,61 @@
       </div>
       <div class="log" id="simLog" style="margin-top:10px"></div>
     </div>
+  </section>
+
+  <!-- delayed-trip protection drill -->
+  <section class="card" id="protectCard">
+    <h2>7. 延时跳闸演练（主机全部就绪后开启）</h2>
+    <div class="row cols-3" style="gap:12px">
+      <div>
+        <div class="k muted" style="font-size:11px;margin-bottom:4px">过载功率阈值 (W)</div>
+        <input id="overloadW" type="number" min="1" step="10" value="1000">
+      </div>
+      <div>
+        <div class="k muted" style="font-size:11px;margin-bottom:4px">跳闸延时 (s)</div>
+        <input id="tripDelay" type="number" min="1" step="1" value="3">
+      </div>
+      <div style="display:flex;align-items:flex-end">
+        <button class="primary" id="armBtn" disabled>开启延时跳闸演练</button>
+      </div>
+    </div>
+    <p class="muted" style="font-size:12px;margin:8px 0 0">
+      总功率连续超过过载阈值达到设定时长，配电端断开整柜；功率降至阈值或以下，过载计时归零。
+    </p>
+
+    <div class="row cols-4" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:14px">
+      <div class="stat"><span class="k">保护状态</span><span class="v small" id="armState">未开启</span></div>
+      <div class="stat"><span class="k">连续过载秒数</span><span class="v small" id="streakTxt">—</span></div>
+      <div class="stat"><span class="k">保护期实测峰值</span><span class="v small" id="armPeakTxt">—</span></div>
+      <div class="stat"><span class="k">跳闸秒 / 带载拒收</span><span class="v small" id="tripTxt">—</span></div>
+    </div>
+
+    <h2 style="margin-top:18px">带载试请求（额外瓦数 × 持续秒数，每台同时一笔）</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>主机</th>
+          <th class="num">额外瓦数 (W)</th>
+          <th class="num">持续秒数 (s)</th>
+          <th>在途带载</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="loadRows"></tbody>
+    </table>
+    <p class="muted" style="font-size:12px;margin-bottom:0">
+      叠加后功率超过机柜原上限，配电端直接拒收（409）；未跳闸时带载到期即完成，
+      跳闸时未到期与同秒到期的请求均记中断。
+    </p>
+
+    <h2 style="margin-top:18px">带载请求结果</h2>
+    <table>
+      <thead>
+        <tr><th>#</th><th>主机</th><th class="num">额外 W</th><th class="num">持续 s</th>
+        <th class="num">起</th><th class="num">止</th><th>状态</th><th class="num">结束秒</th></tr>
+      </thead>
+      <tbody id="jobLog"><tr><td colspan="8" class="muted">暂无带载请求</td></tr></tbody>
+    </table>
   </section>
 </main>
 
@@ -429,10 +491,13 @@ function render(s) {
   renderEvents(s);
   renderRequests(s);
   renderSim(s);
+  renderProtection(s);
 
   // persistent state banner; a one-off action banner wins for this render
   if (!s.configured) {
     banner("尚未配置：填写 2～6 台主机、机柜上限与复电时限后点「应用配置」。", "warn");
+  } else if (s.tripped) {
+    banner(`整柜已于 ${s.tripped_at}s 跳闸：值班台停止转发试请求，可继续查看保护期峰值与每笔带载结果。`, "bad");
   } else if (s.stopped) {
     banner(`重排无解：已停止新合闸。已就绪主机继续接单；剩余 ${s.remaining}s。`, "bad");
   }
@@ -557,6 +622,91 @@ function renderSim(s) {
   }
 }
 
+/* ---------------- delayed-trip protection ---------------- */
+const JOB_STATUS = { active: "带载中", completed: "已完成", interrupted: "已中断" };
+
+function renderProtection(s) {
+  const p = s.protection || {};
+  // header pill + fast-forward controls
+  $("tripPill").style.display = s.tripped ? "inline-block" : "none";
+  const canArm = s.configured && s.closed && !p.armed && !s.tripped &&
+    s.hosts.length > 0 && s.hosts.every(h => h.ready_actual !== null);
+  $("armBtn").disabled = !canArm || busy;
+  $("overloadW").disabled = p.armed || busy;
+  $("tripDelay").disabled = p.armed || busy;
+  const canFf = s.configured && s.closed && !s.tripped;
+  $("ffBtn").disabled = !canFf || busy;
+  $("ffSecs").disabled = !canFf || busy;
+  $("ffHint").textContent = s.tripped
+    ? `已停在跳闸秒 ${s.tripped_at}s`
+    : (p.armed ? "保护已开启：空档秒压缩推进，遇跳闸停在实际跳闸秒" : "");
+
+  // status stats
+  $("armState").textContent = s.tripped
+    ? `已跳闸 @${s.tripped_at}s`
+    : (p.armed ? `开启中（阈值 ${fmt(p.overload_w)}W / ${p.trip_delay_s}s）` : "未开启");
+  $("armState").style.color = s.tripped ? "var(--bad)"
+    : (p.armed ? "var(--warn)" : "var(--dim)");
+  $("streakTxt").textContent = p.armed ? `${p.overload_streak || 0} / ${p.trip_delay_s} s` : "—";
+  $("armPeakTxt").textContent = p.armed ? `${fmt(p.arm_peak_w)} W @${p.arm_peak_at ?? "—"}s` : "—";
+  $("tripTxt").textContent = p.armed
+    ? `${s.tripped ? s.tripped_at + "s" : "未跳闸"} / 拒收 ${p.load_refused || 0}` : "—";
+
+  // per-host load rows
+  const lb = $("loadRows");
+  lb.innerHTML = "";
+  for (const h of s.hosts) {
+    const active = (p.jobs || []).some(j => j.host === h.name && j.status === "active");
+    const tr = document.createElement("tr");
+    const nameTd = el("td"); nameTd.appendChild(el("span", "hostname", h.name));
+    const wTd = document.createElement("td");
+    const wInput = document.createElement("input");
+    wInput.type = "number"; wInput.min = "1"; wInput.step = "10"; wInput.value = "150";
+    wInput.className = "load-extra"; wInput.style.width = "100px";
+    wTd.appendChild(wInput);
+    const dTd = document.createElement("td");
+    const dInput = document.createElement("input");
+    dInput.type = "number"; dInput.min = "1"; dInput.step = "1"; dInput.value = "4";
+    dInput.className = "load-dur"; dInput.style.width = "90px";
+    dTd.appendChild(dInput);
+    const activeTd = el("td", active ? "phase starting" : "muted", active ? "在途一笔" : "空闲");
+    const opTd = document.createElement("td");
+    const btn = document.createElement("button");
+    btn.textContent = "发送带载";
+    btn.disabled = !p.armed || s.tripped || h.ready_actual === null || active || busy;
+    btn.onclick = () => sendLoad(h.name, wInput.value, dInput.value);
+    opTd.appendChild(btn);
+    tr.append(nameTd, wTd, dTd, activeTd, opTd);
+    lb.appendChild(tr);
+  }
+
+  // job ledger
+  const jb = $("jobLog");
+  jb.innerHTML = "";
+  const jobs = p.jobs || [];
+  if (!jobs.length) {
+    const tr = el("tr"); const td = el("td", "muted", "暂无带载请求"); td.colSpan = 8;
+    tr.appendChild(td); jb.appendChild(tr);
+  } else {
+    for (const j of [...jobs].reverse()) {
+      const cls = j.status === "interrupted" ? "reqbad"
+        : (j.status === "completed" ? "reqok" : "phase starting");
+      const tr = document.createElement("tr");
+      tr.append(
+        el("td", "num", "#" + j.id),
+        el("td", "", j.host),
+        el("td", "num", fmt(j.extra_w)),
+        el("td", "num", j.duration_s),
+        el("td", "num", j.start_t + "s"),
+        el("td", "num", j.end_t + "s"),
+        el("td", cls, JOB_STATUS[j.status] || j.status),
+        el("td", "num", j.finish_t === null ? "—" : j.finish_t + "s"),
+      );
+      jb.appendChild(tr);
+    }
+  }
+}
+
 /* ---------------- actions ---------------- */
 async function act(fn) {
   if (busy) return;
@@ -642,6 +792,58 @@ async function requestAll() {
   });
 }
 
+async function armProtection() {
+  await act(async () => {
+    const payload = {
+      overload_w: Number($("overloadW").value),
+      trip_delay_s: Number($("tripDelay").value),
+    };
+    const data = await api("/api/protection/arm", payload);
+    if (data.error) { banner("开启保护失败：" + data.error, "bad", true); return; }
+    banner(`延时跳闸保护已开启：阈值 ${payload.overload_w}W，连续 ${payload.trip_delay_s}s 过载即断开整柜。`,
+           "warn", true);
+    render(data);
+  });
+}
+
+async function sendLoad(name, extraW, durS) {
+  await act(async () => {
+    const payload = { host: name, extra_w: Number(extraW), duration_s: Number(durS) };
+    const data = await api("/api/protection/load", payload);
+    if (data.error) { banner(`${name} 带载被拒：${data.error}`, "bad", true); return; }
+    if (data.accepted === false) {
+      banner(`${name} 带载被配电端拒收：${data.reason || "超过机柜原上限"}`, "bad", true);
+      render(data); return;
+    }
+    if (data.tripped) {
+      banner(`${name} 带载接单秒即触发跳闸（${data.tripped_at}s），在途与同秒到期带载均记中断。`,
+             "bad", true);
+    } else {
+      banner(`${name} 带载 +${payload.extra_w}W × ${payload.duration_s}s 已接单。`, "ok", true);
+    }
+    render(data);
+  });
+}
+
+async function fastForward() {
+  await act(async () => {
+    const target = Number($("ffSecs").value);
+    if (!Number.isInteger(target) || target <= 0) {
+      banner("快进目标必须是正整数秒。", "warn", true); return;
+    }
+    const gap = target - state.now;
+    if (gap <= 0) { banner(`目标秒 ${target} 不晚于当前 ${state.now}s。`, "warn", true); return; }
+    const data = await api("/api/tick", { seconds: gap });
+    if (data.error) { banner("快进失败：" + data.error, "bad", true); return; }
+    if (data.tripped) {
+      banner(`快进在实际跳闸秒 ${data.tripped_at}s 停止（目标 ${target}s）。`, "bad", true);
+    } else {
+      banner(`已快进到 ${data.now}s（与逐秒拨钟结果一致，空档秒不增加配电请求）。`, "ok", true);
+    }
+    render(data);
+  });
+}
+
 function toggleRun() {
   if (runTimer) {
     clearInterval(runTimer); runTimer = null;
@@ -668,6 +870,8 @@ $("stepBtn").onclick = () => tick(1);
 $("step5Btn").onclick = () => tick(5);
 $("runBtn").onclick = toggleRun;
 $("reqAllBtn").onclick = requestAll;
+$("armBtn").onclick = armProtection;
+$("ffBtn").onclick = fastForward;
 $("resetBtn").onclick = () => act(async () => {
   const data = await api("/api/reset", {});
   banner("演练已重置，可修改参数后重新应用。", "warn", true);
